@@ -6,6 +6,9 @@
 from typing import Any, Dict, List, Optional
 import torch
 import logging
+import gemlite
+cache_file = "/tmp/gemlite_cache.json"
+gemlite.load_config(cache_file)
 
 from vllm.model_executor.layers.linear import (
     LinearBase,
@@ -25,13 +28,18 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 from vllm.model_executor.parameter import BasevLLMParameter, PackedvLLMParameter
 
-# HQQ
-from vllm.model_executor.layers.quantization.hqq_marlin import (
-    HQQMarlinConfig,
-    HQQZeroScaleParameter,
-    HQQEmptyParameter,
-    error_loader,
+from vllm.model_executor.layers.quantization import QuantizationMethods
+from vllm.model_executor.layers.quantization.base_config import (
+    QuantizationConfig,
+    QuantizeMethodBase,
 )
+from vllm.model_executor.layers.quantization.utils.quant_utils import gptq_pack
+from vllm.model_executor.parameter import (
+    BasevLLMParameter,
+    GroupQuantScaleParameter,
+    PackedvLLMParameter,
+)
+
 from ..core.quantize import Quantizer, HQQLinear, BaseQuantizeConfig
 
 # Add new linear methods in order to use loader_v2
@@ -108,6 +116,34 @@ QUANT_NAME = "hqq"
 
 # Override HQQweightParameter to support more nbits.
 # TODO: 3-bit support not added yet.
+
+# HQQZeroScaleParameter / HQQEmptyParameter borrowed from vLLM
+class HQQZeroScaleParameter(GroupQuantScaleParameter):
+    def load_merged_column_weight(self, loaded_weight: torch.Tensor, **kwargs):
+        loaded_weight = loaded_weight.reshape(-1, self.shape[1])
+        super().load_merged_column_weight(loaded_weight, **kwargs)
+
+    def load_row_parallel_weight(self, loaded_weight: torch.Tensor):
+        loaded_weight = loaded_weight.reshape(self.shape[0], -1)
+        super().load_row_parallel_weight(loaded_weight)
+
+    def load_qkv_weight(self, loaded_weight: torch.Tensor, **kwargs):
+        loaded_weight = loaded_weight.reshape(-1, self.shape[1])
+        super().load_qkv_weight(loaded_weight, **kwargs)
+        
+class HQQEmptyParameter(BasevLLMParameter):
+    def load_merged_column_weight(self, loaded_weight: torch.Tensor, **kwargs):
+        pass
+
+    def load_row_parallel_weight(self, loaded_weight: torch.Tensor):
+        pass
+
+    def load_qkv_weight(self, loaded_weight: torch.Tensor, **kwargs):
+        pass
+
+def error_loader(param: torch.Tensor, loaded_weight: torch.Tensor) -> None:
+    raise ValueError("No loader provided for HQQ parameter!")
+
 class HQQweightParameter(PackedvLLMParameter):
     def __init__(self, packed_factor: int, packed_dim: int, weight_bits: int, **kwargs):
         super().__init__(packed_factor, packed_dim, None, **kwargs)
@@ -169,13 +205,6 @@ class HQQOnTheFlyweightParameter(PackedvLLMParameter):
         loaded_weight = loaded_weight.view(-1, self.input_shape)
         super().load_qkv_weight(loaded_weight, **kwargs)
 
-
-#Create alias
-@register_quantization_config("hqq_marlin")
-class HQQMarlinPrequantizedConfig(HQQMarlinConfig):
-    @classmethod
-    def get_name(cls) -> str:
-        return 'hqq_marlin'
 
 ##############################################################################################
 #HQQBaseVLLMConfig / HQQBaseVLLMLinear
@@ -529,6 +558,8 @@ class HQQGemLiteVLLMLinear(HQQBaseVLLMLinear):
             output_dtype=gemlite_dtype,
             scaled_activations=False,
         )
+        
+        logger.info(f"Processing {layer.weight.shape} with {gemlite_dtype}")
 
         gemlite_linear.pack(
             self.unpack(layer, dtype=torch.uint8)
@@ -562,7 +593,6 @@ class HQQGemLiteVLLMLinear(HQQBaseVLLMLinear):
 ##############################################################################################
 # Backends
 class VLLM_HQQ_BACKEND:
-    MARLIN = HQQMarlinConfig
     GEMLITE = HQQGemLiteConfig
     PYTORCH = HQQPytorchConfig
 
@@ -577,7 +607,7 @@ COMPILE_OPTIONS = {}  # {"mode":"max-autotune-no-cudagraphs"}
 # On-the-fly quantization
 @register_quantization_config("hqq_onthefly")
 class HQQOnTheFlyConfig(QuantizationConfig):
-    """Config class for HQQ Marlin"""
+    """Config class for HQQ"""
 
     def __init__(
         self,
@@ -692,10 +722,6 @@ class HQQOnTheFlyMethod(LinearMethodBase):
         shape      = layer.weight.shape
         tmp_linear = None
 
-        # Marlin
-        if DEFAULT_VLLM_HQQ_BACKEND == VLLM_HQQ_BACKEND.MARLIN:
-            raise NotImplementedError("MARLIN backend is not implemented yet for on-the-fly quantization.")
-
         processor_args = {'device': device, 'dtype':self.params_dtype}
 
         if W_nbits == 8:
@@ -707,6 +733,8 @@ class HQQOnTheFlyMethod(LinearMethodBase):
                 tmp_linear.weight.data = layer.weight
                 tmp_linear.in_features = layer.weight.shape[1]
                 tmp_linear.out_features = layer.weight.shape[0]
+                
+                logger.info(f"Processing {tmp_linear.weight.data.shape}")
         
                 if "dynamic" in quant_mode:
                     processor = gemlite.helper.A8W8_int8_dynamic #default: A8W8 int8
@@ -745,6 +773,8 @@ class HQQOnTheFlyMethod(LinearMethodBase):
                 tmp_linear.in_features = layer.weight.shape[1]
                 tmp_linear.out_features = layer.weight.shape[0]
                 layer.quant_layer = tmp_linear
+                
+                logger.info(f"Processing {tmp_linear.weight.data.shape}")
 
                 if('mxfp8' in quant_mode):
                     processor = gemlite.helper.A8W4_MXFP_dynamic #MXFP8 x MXFP4
@@ -778,6 +808,8 @@ class HQQOnTheFlyMethod(LinearMethodBase):
 
         #Clean-up
         torch.cuda.empty_cache()
+        
+        gemlite.cache_config(cache_file)
 
         # Compile
         if HQQOnTheFlyMethod.enable_compile:
